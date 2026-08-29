@@ -19,7 +19,7 @@ A self-hoster finishes signup and already has a real, personalized week — spli
 - Must stay fully client-side/deterministic — no LLM/AI call, no new server-side logic (openGym's whole positioning is self-hosted, no cloud dependencies, no telemetry).
 - Must reuse existing UI primitives — no new wizard route; chain bottom sheets the way `frontend/src/sheets.jsx:824` already chains a body-weight check-in into starting a workout via an `onDone` callback. Note: every existing `onDone` use (`BwSheet`, `CustomExForm`, `importFromApp`) is a single sheet firing one callback, not a multi-sheet chain — this design extends that pattern to a 5-deep chain (goal → experience → days/week → height → weight), it does not reuse an existing chain as-is.
 - Height, weight, goal, experience, and daysPerWeek all become real persisted profile fields, not throwaway inputs discarded after plan generation.
-- Scope is the `RegisterSheet` (passkey signup) flow only. Guest mode (`Continue without account`, which calls `setGuest(true)` directly in `Login.jsx` and never touches `RegisterSheet`) does not get this onboarding chain in this round — explicitly out of scope, flagged as a follow-up.
+- Scope is the `RegisterSheet` (passkey signup) flow only. Guest mode (`Continue without account`, which calls `setGuest(true)` directly in `Login.jsx` and never touches `RegisterSheet`) does not get this onboarding chain in this round — explicitly out of scope, flagged as a follow-up. **Also explicitly out of scope, surfaced during eng review:** `Settings.jsx:333`'s `RegisterInline` — a second, near-verbatim `passkeyRegister → hasData → push/pull` flow reached via "Create passkey profile" in Settings (the guest-with-real-data → real-account upgrade path). It is not modified by this round; flagged as a named follow-up rather than left silently undecided.
 
 ## Premises
 
@@ -49,25 +49,96 @@ Same decision table, but exercise slots are filled by a real query over the 1,32
 
 **Minimal generator core, with weight and height genuinely driving it, deload logic included from day one.**
 
-`frontend/src/lib/generate-plan.js` — pure function, input `{goal, experience, daysPerWeek, weight, height}`:
-- **Split + policy:** hardcoded decision table, `{goal, experience, daysPerWeek} → split type` (reuses `starterRoutines()`'s spec-to-routine builder from `starter.js`, generalized to take any spec instead of the hardcoded PPL one); `experience → progression policy` reuses the existing `POLICIES` from the progression-rule engine — no new policy logic. `daysPerWeek` also picks fixed weekday slots per split size (e.g. 3→Mon/Wed/Fri, 4→Mon/Tue/Thu/Fri, 5→Mon-Fri) — see Open Questions for the exact table.
-- **Weight → starting loads:** for main-lift slots (squat/bench/deadlift/OHP-pattern), suggested starting weight = bodyweight × a standard novice multiplier per lift, written into `exWeights` so first-session weights aren't blank.
-- **Height + weight → BMI calibration:** a small hardcoded substitution table (3-4 entries, e.g. box jump→step-up, standing calf raise→seated) picked by BMI bucket, plus a BMI-adjusted cardio pace default. Scoped explicitly small — not deferred to "a future curated pass."
+```
+ONBOARDING (RegisterSheet.go(), Login.jsx)
+────────────────────────────────────────────────────────────────────────
+  passkeyRegister() succeeds
+        │
+        ▼
+  setUser(u)                          ← fires immediately, as today
+        │
+        │   close() DEFERRED past this point (was: immediate, today)
+        ▼
+  ┌─────────────────────────────────────────────────────┐
+  │ chain state (JS closure only — nothing written yet)  │
+  │                                                       │
+  │  trainingGoal ──▶ experience ──▶ daysPerWeek ──▶      │
+  │                                                       │
+  │  height (new widget, no existing primitive) ──▶      │
+  │                                                       │
+  │  weight (OnboardingWeightStep — reuses WeightInput   │
+  │          only; NO skip button; NOT written yet)      │
+  └─────────────────────────────────────────────────────┘
+        │
+        │  app killed/backgrounded anywhere above? ──▶ S stays DEF,
+        │  (no partial write — the whole point of buffering)   existing
+        │                                                       empty-state
+        ▼                                                       UI handles it
+  generatePlan({trainingGoal, experience, daysPerWeek,
+                weight, height})
+        │
+        ├──▶ split + policy lookup (decision table)
+        ├──▶ weekday slot assignment
+        ├──▶ bodyweight × conservative multiplier → exWeights (main lifts)
+        └──▶ BMI bucket → substitution table + cardio pace
+        │
+        ▼
+  ONE atomic write: routines / week / exWeights /
+  trainingGoal / experience / daysPerWeek / height / planStart
+        │
+        ▼
+  close() ──▶ pushState() / pullState()
+
+
+DELOAD CHECK (nextPrescription(), progression.js — called from
+sheets.jsx:833 and Workout.jsx:286, both patched identically)
+────────────────────────────────────────────────────────────────────────
+  isDeloadWeek(S.planStart)
+        │
+        ├─ S.planStart unset (pre-feature account, or used the old
+        │  manual "Load starter plan" button) ──▶ always false
+        │
+        └─ weekNumber = floor(daysSince(planStart)/7) + 1   (1-indexed)
+                 │
+                 └─ weekNumber % 6 === 0 ?  ──▶ true at weeks 6,12,18…
+                                                  (never week 0/day-one)
+        │
+        ▼
+  if (isDeloadWeek) → deload branch        ◄── checked BEFORE last.ok,
+  else if (last.ok) → up                        not OR'd into the later
+  else if (stalls >= deloadAt) → deload          stall-check (that would
+  else → hold                                    be a no-op for anyone
+                                                  currently progressing)
+
+  Note: bodyweight-logged exercises (w<=0 branch) have NO deload path
+  at all — isDeloadWeek is a no-op there, by pre-existing design.
+```
+
+`frontend/src/lib/generate-plan.js` — pure function, input `{trainingGoal, experience, daysPerWeek, weight, height}` (renamed from `goal` during eng review — `S.goal` collided with the existing `S.targetW`/`GoalSheet` "Goal" feature, a target-bodyweight UI already on Home/Stats; `trainingGoal` avoids the collision entirely):
+- **Split + policy:** hardcoded decision table, `{trainingGoal, experience, daysPerWeek} → split type` (reuses `starterRoutines()`'s spec-to-routine builder from `starter.js`, generalized to take any spec instead of the hardcoded PPL one); `experience → progression policy` reuses the existing `POLICIES` from the progression-rule engine — no new policy logic. `daysPerWeek` also picks fixed weekday slots per split size (e.g. 3→Mon/Wed/Fri, 4→Mon/Tue/Thu/Fri, 5→Mon-Fri) — see Open Questions for the exact table.
+- **Weight → starting loads:** for main-lift slots (squat/bench/deadlift/OHP-pattern), suggested starting weight = bodyweight × a standard novice multiplier per lift, written into `exWeights` so first-session weights aren't blank. **Conservative by design (eng review):** the multiplier table must skew toward underestimating, not a "realistic average." This is a deliberate self-reported-data-only tradeoff — no actual strength check exists (no assessment set, no "what can you currently lift" question), so the formula has real individual variance, and the risk is asymmetric: an undershoot self-corrects within one session via the existing progression engine, an overshoot risks an unsafe rep with no such correction. Pin conservative multipliers, not merely "a standard reference," when sourcing the table (see Open Questions).
+- **Height + weight → BMI calibration:** a small hardcoded substitution table (3-4 entries, e.g. box jump→step-up, standing calf raise→seated) picked by BMI bucket, plus a BMI-adjusted cardio pace default. Scoped explicitly small — not deferred to "a future curated pass." Known limitation, not fixed this round: BMI doesn't distinguish muscle from fat mass, so this is a heuristic, not a fitness assessment — flagged in Open Questions, not treated as more rigorous than it is.
 - **Deload weeks, in core scope, but not free:** a new field `S.planStart` (ISO date, deliberately *not* nested under `S.week` — `S.week` is already `{weekday: routineId}` everywhere in the codebase, e.g. `Home.jsx`'s "days planned" stat iterates its keys as weekdays, so a nested property there would corrupt that read) is stamped when `generatePlan()` runs. Week number is derived, not stored: `floor(daysSince(S.planStart) / 7)`, **1-indexed** (`weekNumber = floor(daysSince/7) + 1`, so the onboarding week itself is week 1, never week 0). A **new, small, flat week-cadence rule** — not a reuse of `DELOAD_AFTER` as originally described (that value counts consecutive missed sessions for one exercise, not calendar weeks, and doesn't transfer directly, per-policy or otherwise) — flags every 6th week (`weekNumber % 6 === 0`; with 1-indexing this fires at week 6, 12, 18…, never on day one) as deload, same cadence for every policy.
   - **Plumbing:** both real call sites of `nextPrescription()` — `sheets.jsx:833` and `Workout.jsx:286` — currently call it as `nextPrescription(S, cfg, routine)`, with `S` already in scope at both. Add a new optional 4th parameter, `isDeloadWeek`, computed at each call site via a shared `isDeloadWeek(S.planStart)` helper (`generate-plan.js` or `progression.js`, not inline duplication, not present at all when `S.planStart` is unset — see Open Questions).
   - **Interaction with the existing stall-based deload — must short-circuit ahead of, not inside, the success branch:** all three policy branches in `nextPrescription()` (time mode, double mode, linear/greyskull mode — three separate call sites inside the function, not one) currently return `kind: 'up'` immediately on `if (last.ok) { ... }`, *before* ever reaching the later `stalls >= deloadAt` check. OR-ing `isDeloadWeek` into that later check alone is a no-op for the common case: a lifter whose last session succeeded — the normal case on a working plan — would still get `kind: 'up'` on a calendar deload week, never reaching the deload branch at all. The check must instead gate ahead of `last.ok` in all three branches: `if (isDeloadWeek) { ...same deload branch the stall path already returns... } else if (last.ok) { kind: 'up' ... } else if (stalls >= deloadAt) { ...deload... } else { ... }` — same existing output shape, no new `kind`, but now actually reachable for a successfully-progressing lifter, which is the audience a periodized deload exists for.
 - Exercise picks stay curated IDs per slot (Approach B's live library filter is explicitly out of scope this round).
 - `goal`, `experience`, and `daysPerWeek` persist on `S` alongside height/weight (not just used-once-and-discarded), so a future "regenerate" or profile-display feature has something to read.
 
-UI: `RegisterSheet.go()` currently calls `close()` immediately after `setUser(u)`, before the push/pull branch (`Login.jsx:25`). This needs restructuring, not just insertion: `close()` is deferred until the onboarding chain's final step resolves — `setUser(u)` fires immediately (as today), but the sheet stays open and chains directly into the first question sheet, copying (and extending, see Constraints) the `BwSheet`-with-`required:true`-and-`onDone` pattern (`frontend/src/sheets.jsx:824`): goal → experience → days/week → height → weight → `generatePlan()` → write `routines`/`week`/progression config the same way `loadStarterPlan()` writes state today (that function does not write `dayPlan`, and neither does this — `dayPlan` is for per-date overrides, not initial plan creation, so it's dropped from scope here) → `close()` → `pushState()`/`pullState()`. Running the chain before `pullState()` avoids a race where server state could overwrite the freshly-generated local plan mid-onboarding.
+UI: `RegisterSheet.go()` currently calls `close()` immediately after `setUser(u)`, before the push/pull branch (`Login.jsx:25`). This needs restructuring, not just insertion: `close()` is deferred until the onboarding chain's final step resolves — `setUser(u)` fires immediately (as today), but the sheet stays open and chains into the first question sheet: goal → experience → days/week → height → weight → `generatePlan()` → write `routines`/`week`/progression config the same way `loadStarterPlan()` writes state today (that function does not write `dayPlan`, and neither does this — `dayPlan` is for per-date overrides, not initial plan creation, so it's dropped from scope here) → `close()` → `pushState()`/`pullState()`. Running the chain before `pullState()` avoids a race where server state could overwrite the freshly-generated local plan mid-onboarding.
 
-**Effort (revised from Approach A's estimate, which was for the smaller/rejected version):** M (human: ~3 days / CC: ~1.5-2 hrs) — three real generation dimensions (loads, BMI substitution, deload cadence) plus one small `progression.js` change, not just the split/policy table.
+**Two chain steps need new components, not a reuse of one existing pattern (corrected during eng review — the original wording understated this):**
+- **Height** has no reusable existing primitive at all (`WeightInput`/`BwSheet` only exist for weight, tied to `S.unit` kg/lb) — it's new UI from scratch: a units question (cm vs ft/in), a reasonable range, and a storage shape. Not the same effort as "wire weight into the existing log," despite Next Steps step 2 originally implying otherwise.
+- **Weight** is *not* a reuse of `BwSheet` as-is. `BwSheet`'s `required:true` mode (the pattern this design is based on) has a "Start without weighing in" button (`onDone(null)`) and calls `update()` — writing `S.bodyweight` immediately — inside its own `save()`, before the chain's final write. Both properties are wrong for onboarding: a skippable weight input would let one tap defeat the entire "weight must actually drive generation" premise this design exists for, and an immediate write means an interrupted chain (killed app between the weight step and the final write) leaves a stray `S.bodyweight` entry with no plan/`planStart` — not the clean `DEF` state the architecture review's interruption-handling resolution assumes. Onboarding's weight step is therefore a small new variant — `OnboardingWeightStep` — that reuses only the `WeightInput` input control, has no skip button (weight is mandatory here, unlike the legitimate-to-skip pre-workout check-in), and holds its value in the chain's in-memory state rather than writing immediately, so every answer commits atomically in the single final write alongside `routines`/`week`/etc. `BwSheet` itself is unchanged and still used as-is for the pre-workout check-in.
+
+**Effort (revised twice — once from Approach A's smaller/rejected estimate, again after eng review surfaced two new small components):** M (human: ~3.5-4 days / CC: ~2-2.5 hrs) — three real generation dimensions (loads, BMI substitution, deload cadence), one small `progression.js` change, a new height input widget, and a new (not reused) weight-step component, not just the split/policy table.
 
 ## Open Questions
 
-- Bodyweight-multiplier table for starting loads (squat/bench/deadlift/OHP) — needs sourcing from a standard strength-standards reference before implementation; not yet pinned to exact numbers.
+- Bodyweight-multiplier table for starting loads (squat/bench/deadlift/OHP) — needs sourcing from a standard strength-standards reference before implementation; not yet pinned to exact numbers. Must be sourced/tuned conservative, not "realistic average" (see Recommended Approach) — this constrains which reference tables are usable, not just which numbers to copy.
+- BMI-bucket → exercise-substitution mapping — the 3-4 entries themselves aren't written yet, and BMI is a known-crude proxy (doesn't distinguish muscle from fat mass); accepted as a heuristic for this round, not a fitness assessment.
 - Exact `daysPerWeek → split type → weekday slots` table (e.g. 3→PPL-lite on Mon/Wed/Fri, 4→upper/lower on Mon/Tue/Thu/Fri, 5→PPL+arms Mon-Fri) needs pinning during implementation — not blocking the design, but the exact table isn't written yet.
-- Whether guest-mode signup (`Continue without account`) should get this onboarding chain later — explicitly deferred, not answered here.
+- Whether guest-mode signup (`Continue without account`) or the Settings `RegisterInline` upgrade path should get this onboarding chain later — both explicitly deferred, not answered here (see Constraints).
+- Next Steps' step ordering (1-5) stamps `S.planStart` in step 3, before step 5 builds the `isDeloadWeek` logic that gives it meaning — harmless if implemented as one PR (nothing reads `planStart` until step 5 lands), but if these ever ship incrementally, there's a window where `planStart` is stamped and silently inert. Worth a one-line note in the PR if split across multiple landings; not a design change.
 
 ## Reviewer Concerns
 
@@ -83,8 +154,74 @@ Surfaced by the round-3 (final, capped) adversarial review; real but minor enoug
 
 - A freshly created profile that answers all onboarding questions lands on a non-empty weekly plan with per-exercise starting weights already filled in and a progression policy assigned per routine — no manual setup required.
 - Two profiles with different `experience` values get different progression policies; two profiles with different `daysPerWeek` get structurally different splits.
+- Killing/backgrounding the app mid-chain leaves the account at the pre-existing empty-`DEF` state, not a partial write — no stray `S.bodyweight` entry, no half-generated plan (see the "not a reuse of `BwSheet`" note above; this guarantee depends on the weight step buffering rather than writing immediately).
 - Deload weeks appear automatically every 6th week since `S.planStart`, without any new manual tracking UI, and prescribed sets/reps actually scale down that week via the existing `stalls >= deloadAt` branch in `nextPrescription()` (not just a cosmetic label, and without double-applying alongside a simultaneous stall-triggered deload).
-- A test file (`generate-plan.test.js`, mirroring the existing `progression.test.js` pattern) asserts different input combinations produce different, correct split/policy/weight output.
+- A test file (`generate-plan.test.js`, mirroring the existing `progression.test.js` pattern) asserts different input combinations produce different, correct split/policy/weight output, that every combination the onboarding UI can actually produce is covered by the decision table (no unmapped-input crash risk), and that every BMI-substitution-table ID resolves to a real `EXIDX` entry (eng review's two critical gaps).
+
+## UI/UX Specification
+
+Added by `/plan-design-review` (initial design score 3/10 — see GSTACK REVIEW REPORT for the full pass breakdown). No `DESIGN.md` exists in this repo; specs below follow the app's existing visual language (verified against `assets/screenshots/home.png`): near-black background, dark rounded cards, green primary accent (`#3ecf5f`-ish), yellow reserved for the existing `S.targetW`/"Goal" feature (never reused here — see the `trainingGoal` rename above), bold rounded sans headline type, minimal hand-drawn-style icons.
+
+### Information architecture (all 5 steps, same shape)
+
+Every step: progress indicator (n of 5, subtle, top) → question headline → one-line "why we're asking" explainer → single input control → primary "Continue" button (disabled until answered), bottom-anchored. One wireframe sketch was built for the height step (the one genuinely new widget) and rendered — matches the app's real screenshot style:
+
+```
+┌─────────────────────────────┐
+│ ●●●●○  (progress: step 4/5) │
+│                             │
+│ What's your height?         │  ← headline
+│ Used to calibrate exercise  │  ← why-we-ask, one line, muted
+│ suggestions — stays on this │
+│ device.                     │
+│                             │
+│ ┌─────────────────────────┐ │
+│ │  [cm] [ft/in]            │ │  ← unit toggle
+│ │                           │ │
+│ │       175 cm              │ │  ← value display
+│ │  ────────●────────        │ │  ← slider
+│ └─────────────────────────┘ │
+│                             │
+│ This step can't be skipped  │  ← mandatory notice, muted
+│                             │
+│                             │
+│      [ Continue ]           │  ← primary button, bottom
+└─────────────────────────────┘
+```
+
+Screen-by-screen content:
+
+| Step | Headline | Input | Why-we-ask line |
+|---|---|---|---|
+| 1. `trainingGoal` | "What are you training for?" | Segmented/list select: Strength, Hypertrophy, General fitness, Fat loss | "Shapes which split and rep ranges we build your plan from." |
+| 2. `experience` | "How long have you been training?" | Segmented: New to this, Some experience, Experienced | "Sets your starting progression rule — how fast your weights increase." |
+| 3. `daysPerWeek` | "How many days a week can you train?" | Segmented/stepper: 3, 4, 5 | "Determines your split — which muscle groups pair on which day." |
+| 4. `height` | "What's your height?" | New widget (see below) | "Used to calibrate exercise suggestions — stays on this device." |
+| 5. `weight` | "What's your current weight?" | `OnboardingWeightStep` (reuses `WeightInput`) | "Used to set your starting weights so day one isn't guesswork." |
+
+**Chain-level exit:** confirmed no explicit "skip all of this" affordance — killing/backgrounding the app already falls back to the pre-existing empty state (architecture decision), and every question here is data the user explicitly asked the app to use, not incidental friction.
+
+### Interaction state table
+
+| Screen | Loading | Empty | Error | Success | Partial |
+|---|---|---|---|---|---|
+| Any of the 5 question steps | N/A — no async work, answer is captured instantly on tap/slide | N/A — always has a default value pre-selected/pre-set (no blank-state risk) | Height/weight: value outside a plausible range (e.g. 0 or negative) disables Continue with an inline message, doesn't block the slider itself | Continue button enables the instant a value is set; tapping advances immediately | Interrupted mid-chain → falls back to today's empty-state screen (Home/Plan's existing "Load starter plan" button), not a partial/broken state |
+| Transition to generated plan | **None, by design.** `generatePlan()` is a synchronous pure function over a small decision table — no network round-trip, sub-millisecond real cost. A manufactured loading beat here would be added latency with nothing behind it, undercutting the app's own "no cloud round-trip" positioning. Continue tap → plan appears immediately. | — | — | Plan renders with routines/week/starting-weights already filled in | — |
+| Workout screen, BMI-substituted exercise | N/A | N/A | N/A | A substituted exercise row shows a small, dismissible ⓘ note ("Swapped in for your split") — tappable for a one-line explainer. Never mentions BMI, weight, or height directly; names that a swap happened without being clinical about why. Design-for-trust principle: an unexplained silent change to what someone sees erodes trust faster than a calm one-line note. | — |
+
+### Accessibility baseline (this round, not deferred)
+
+- All tap targets ≥ 44×44px — applies to the unit-toggle buttons, the Continue button, and the slider thumb (the wireframe's slider thumb is visually ~26px; the tappable hit area must be padded out to 44px, larger than the visible dot).
+- Body text ≥ 16px, ≥ 4.5:1 contrast against the `#0a0a0a` background — verify the muted "why we're asking" gray specifically, since low-contrast secondary text is the most common place this slips.
+- Every input has a visible label, never placeholder-only (the headline itself serves as the label for each step, satisfying this by construction — no separate fix needed).
+- Height/weight sliders: `role="slider"` with `aria-valuenow`/`aria-valuemin`/`aria-valuemax`, updated live as the value changes.
+- Unit toggle (cm/ft-in, kg/lb): `aria-pressed` on the active unit button.
+
+## Approved Mockups
+
+| Screen/Section | Mockup Path | Direction | Notes |
+|----------------|-------------|-----------|-------|
+| Onboarding height step | `~/.gstack/projects/shubhamambastha-openGym/designs/onboarding-height-step-20260829/height-step-wireframe.png` | Dark/rounded-card/green-accent, matching the app's real screenshots; cm/ft-in toggle, slider, value display, non-skippable notice | AI mockup generation unavailable (no OpenAI key configured for the gstack designer) — this is a hand-built HTML wireframe, not a generated variant. Same information architecture applies to the other 4 steps (see UI/UX Specification). |
 
 ## Distribution Plan
 
@@ -92,11 +229,11 @@ No new distribution surface — ships as part of the existing frontend bundle bu
 
 ## Next Steps
 
-1. Write `generate-plan.js` with the hardcoded decision table (split/policy/weekday slots) and the bodyweight-multiplier starting-load logic — get this covered by a test before touching UI.
-2. Add `height`, `goal`, `experience`, `daysPerWeek` fields to `S` (`frontend/src/store/useStore.js` `DEF`) and wire weight collection into the existing `S.bodyweight` log via `WeightInput`.
-3. Chain the onboarding sheets in `RegisterSheet`'s `go()`, before `pullState()`, extending the `sheets.jsx:824` single-callback pattern to a 5-step chain, calling `generatePlan()` on completion.
-4. Add the small (3-4 entry) BMI-based exercise-substitution table and wire it into slot-filling.
-5. Add `S.planStart` (new top-level field, not nested under `S.week`), a `deriveWeekNumber()` helper, and a new `isDeloadWeek` parameter to `nextPrescription()` in `progression.js`, OR'd into the existing `stalls >= deloadAt` branch at both call sites (`sheets.jsx:833`, `Workout.jsx:286`).
+1. Write `generate-plan.js` with the hardcoded decision table (split/policy/weekday slots) and the bodyweight-multiplier starting-load logic (conservative per Recommended Approach) — get this covered by a test before touching UI.
+2. Add `height`, `trainingGoal`, `experience`, `daysPerWeek`, `planStart` fields to `S` (`frontend/src/store/useStore.js` `DEF`). Build a new height-input widget (no existing primitive — units, range, storage shape, from scratch) and a new `OnboardingWeightStep` component (reuses `WeightInput` only; no skip button; buffers its value in chain state instead of writing immediately, unlike `BwSheet`).
+3. Chain the onboarding sheets in `RegisterSheet`'s `go()`, before `pullState()` (5 steps: trainingGoal → experience → daysPerWeek → height → weight), writing everything in one atomic final write, calling `generatePlan()` on completion.
+4. Add the small (3-4 entry) BMI-based exercise-substitution table and wire it into slot-filling. Includes the workout-screen disclosure UI (small dismissible ⓘ note on a substituted exercise row, tappable for a one-line explainer — never mentions BMI/weight/height directly) per `/plan-design-review`'s trust-and-transparency decision.
+5. Add a `deriveWeekNumber()` helper and a new `isDeloadWeek` parameter to `nextPrescription()` in `progression.js`, checked *ahead of* (not OR'd inside) the `last.ok` branch at both call sites (`sheets.jsx:833`, `Workout.jsx:286`) and in all three policy branches (time/double/linear+greyskull).
 
 ## What I noticed about how you think
 
