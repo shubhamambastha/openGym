@@ -7,6 +7,7 @@ import { DEMO, REPO } from '../lib/demo.js'
 import { useState, useRef, useEffect } from 'react'
 import Icon from '../components/Icon.jsx'
 import { Button } from '../components/ui.jsx'
+import { startOnboarding } from '../sheets.jsx'
 
 function RegisterSheet({ close }) {
   const { setUser, pushState, pullState } = useStore()
@@ -22,9 +23,18 @@ function RegisterSheet({ close }) {
     if (inviteOnly && !code.trim()) { useUI.getState().toast(t('An invite code is required')); return }
     try {
       const u = await passkeyRegister(n, code.trim())
-      setUser(u); close()
-      if (hasData(useStore.getState().S)) { await pushState(); useUI.getState().toast(t('Profile created — data from this device moved into it')) }
-      else { await pullState(); useUI.getState().toast(t('Welcome, {0}', u.name)) }
+      setUser(u)
+      // The sheet stays open and chains straight into the onboarding questions instead of
+      // closing here — close() (and the push/pull decision below) is deferred until the
+      // chain's final step writes the generated plan. See startOnboarding() in sheets.jsx.
+      startOnboarding(async () => {
+        close()
+        // Onboarding's own "Your plan is ready" toast already confirmed success — no
+        // second toast here, just the push/pull decision (hasData is always true once
+        // onboarding has written routines, so this always pushes).
+        if (hasData(useStore.getState().S)) await pushState()
+        else await pullState()
+      })
     } catch (e) { if (e.name !== 'NotAllowedError' && e.name !== 'AbortError') useUI.getState().toast(e.message || t('Registration failed')) }
   }
   return <>

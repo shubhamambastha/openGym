@@ -48,6 +48,24 @@ export const POLICY_DESC = {
 export const DELOAD_AFTER = { linear: 3, greyskull: 1, double: 3, time: 3 }
 const DELOAD_FACTOR = 0.9
 
+// Calendar-based deload cadence, independent of DELOAD_AFTER above (that counts consecutive
+// missed *sessions* for one exercise — it does not transfer to calendar weeks). Only ever
+// non-null for a plan `generatePlan()` built (S.planStart is stamped there); a plan built any
+// other way — e.g. the manual "Load starter plan" button — has no planStart, so this always
+// resolves to "not a deload week" rather than throwing.
+const DELOAD_CADENCE_WEEKS = 6
+export function deriveWeekNumber(planStart) {
+  if (!planStart) return null
+  const start = new Date(planStart + 'T00:00:00')
+  if (Number.isNaN(start.getTime())) return null
+  const daysSince = Math.floor((Date.now() - start.getTime()) / 86400000)
+  return Math.floor(daysSince / 7) + 1 // 1-indexed: the onboarding week itself is week 1, never 0
+}
+export function isDeloadWeek(planStart) {
+  const n = deriveWeekNumber(planStart)
+  return n != null && n % DELOAD_CADENCE_WEEKS === 0
+}
+
 // Body parts where a 5 kg jump is normal rather than brutal.
 const HEAVY_BP = ['upper legs', 'lower legs', 'back', 'hips', 'glutes']
 
@@ -154,8 +172,15 @@ export function stallCount(sessions) {
  * first | up | hold | deload | off, and `why` a translatable template + args so the app can
  * always answer "why this number?". A field the policy has no opinion on comes back
  * undefined and the caller keeps whatever the plan said.
+ *
+ * `isDeloadWeekFlag` (optional 4th param, from `isDeloadWeek(S.planStart)` above) is checked
+ * *ahead of* `last.ok` in every mode below, not OR'd into the later `stalls >= deloadAt`
+ * check — that check sits behind an early `if (last.ok) return {kind:'up'}`, so OR-ing into
+ * it alone would be a no-op for anyone whose last session succeeded, which is the exact
+ * audience a periodized deload exists for. Bodyweight work (the `w <= 0` branch) has no
+ * deload path at all by pre-existing design, so the flag is a no-op there.
  */
-export function nextPrescription(S, cfg, routine) {
+export function nextPrescription(S, cfg, routine, isDeloadWeekFlag) {
   const mode = modeOf(cfg)
   const policy = policyFor(cfg, routine, mode)
   const unit = S.unit || 'kg'
@@ -170,6 +195,10 @@ export function nextPrescription(S, cfg, routine) {
   const deloadAt = DELOAD_AFTER[policy] || 3
 
   if (mode === 'time') {
+    if (isDeloadWeekFlag) {
+      const sec = deloadTo(last.goal || cfg.sec || 0, 5)
+      return { policy, kind: 'deload', sec, why: ['Scheduled deload week — back off to {0}s and build up again.', sec] }
+    }
     if (last.ok) {
       const sec = (last.goal || cfg.sec || 0) + inc
       return { policy, kind: 'up', sec, why: ['Held every set for the full time — target up by {0}s.', inc] }
@@ -209,6 +238,10 @@ export function nextPrescription(S, cfg, routine) {
   if (policy === 'double') {
     const top = cfg.reps || last.goal || 10
     const bottom = Math.min(cfg.repsMin || Math.max(1, top - 2), top)
+    if (isDeloadWeekFlag) {
+      const dw = deloadTo(w, inc)
+      return { policy, kind: 'deload', weight: dw, reps: bottom, why: ['Scheduled deload week — back off to {0} {1} and build up again.', dw, unit] }
+    }
     if (last.ok) return { policy, kind: 'up', weight: snap(w + inc, inc), reps: bottom, why: ['Top of the rep range in every set — {0} {1} more, back to {2} reps.', inc, unit, bottom] }
     if (stalls >= deloadAt) {
       const dw = deloadTo(w, inc)
@@ -219,6 +252,10 @@ export function nextPrescription(S, cfg, routine) {
   }
 
   // linear + greyskull
+  if (isDeloadWeekFlag) {
+    const dw = deloadTo(w, inc)
+    return { policy, kind: 'deload', weight: dw, why: ['Scheduled deload week — back off to {0} {1} and build up again.', dw, unit] }
+  }
   if (last.ok) {
     // Greyskull's final set is taken to failure: double the target reps there and you have
     // earned a double jump.

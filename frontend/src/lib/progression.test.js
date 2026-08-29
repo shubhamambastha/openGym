@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import {
   readSession, sessionsFor, stallCount, nextPrescription, applyPrescription,
-  policyFor, defaultIncrement, POLICIES_FOR, DELOAD_AFTER, MAX_BW_SETS
+  policyFor, defaultIncrement, POLICIES_FOR, DELOAD_AFTER, MAX_BW_SETS,
+  isDeloadWeek, deriveWeekNumber
 } from './progression.js'
 import { EXDB } from './exercises.js'
 
@@ -448,5 +449,79 @@ describe('applyPrescription', () => {
 
   it('never shrinks a session that has already logged sets', () => {
     expect(applyPrescription(sets, { kind: 'up', weight: 60, sets: 1 })).toHaveLength(sets.length)
+  })
+})
+
+describe('deriveWeekNumber / isDeloadWeek', () => {
+  const daysAgo = n => {
+    const d = new Date(); d.setDate(d.getDate() - n)
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+  }
+
+  it('is null/false with no planStart at all', () => {
+    expect(deriveWeekNumber(undefined)).toBeNull()
+    expect(isDeloadWeek(undefined)).toBe(false)
+  })
+
+  it('is week 1 on the day the plan was generated, never week 0', () => {
+    expect(deriveWeekNumber(daysAgo(0))).toBe(1)
+    expect(isDeloadWeek(daysAgo(0))).toBe(false)
+  })
+
+  it('flags every 6th week and no others', () => {
+    expect(deriveWeekNumber(daysAgo(28))).toBe(5)   // floor(28/7)+1 = 5
+    expect(isDeloadWeek(daysAgo(28))).toBe(false)
+    expect(deriveWeekNumber(daysAgo(35))).toBe(6)   // floor(35/7)+1 = 6 — week 6 starts here
+    expect(isDeloadWeek(daysAgo(35))).toBe(true)
+    expect(deriveWeekNumber(daysAgo(41))).toBe(6)   // floor(41/7)+1 = 6 — still week 6
+    expect(isDeloadWeek(daysAgo(41))).toBe(true)
+    expect(deriveWeekNumber(daysAgo(42))).toBe(7)   // floor(42/7)+1 = 7 — week 7 begins
+    expect(isDeloadWeek(daysAgo(42))).toBe(false)
+  })
+
+  it('degrades to false, not a throw, on a malformed planStart', () => {
+    expect(() => isDeloadWeek('not-a-date')).not.toThrow()
+    expect(isDeloadWeek('not-a-date')).toBe(false)
+  })
+})
+
+describe('isDeloadWeekFlag gates ahead of last.ok, in every mode', () => {
+  it('linear/greyskull: overrides a would-be "up" result', () => {
+    const cfg = { id: LIFT, sets: 3, reps: 5, weight: 60, prog: 'linear' }
+    const p = nextPrescription(hist(LIFT, [[60, 5, 5, 5]]), cfg, null, true)
+    expect(p.kind).toBe('deload')
+    expect(p.weight).toBeLessThan(60)
+  })
+
+  it('double progression: overrides a would-be "up" result', () => {
+    const cfg = { id: LIFT, sets: 3, reps: 12, repsMin: 8, weight: 60, prog: 'double' }
+    const S = hist(LIFT, [[60, 12, 12, 12]], { sets: 3, reps: 12 })
+    const p = nextPrescription(S, cfg, null, true)
+    expect(p.kind).toBe('deload')
+  })
+
+  it('timed: overrides a would-be "up" result', () => {
+    const cfg = { id: LIFT, sets: 3, sec: 45, weight: 0, mode: 'time', prog: 'time' }
+    const S = {
+      unit: 'kg',
+      workouts: [{ d: '2026-01-01', entries: [{ id: LIFT, target: { sets: 3, sec: 45, mode: 'time' }, sets: [{ sec: 45, done: true }, { sec: 45, done: true }, { sec: 45, done: true }] }] }]
+    }
+    const p = nextPrescription(S, cfg, null, true)
+    expect(p.kind).toBe('deload')
+  })
+
+  it('bodyweight (w<=0): the flag is a no-op — no deload path exists there by design', () => {
+    const cfg = { id: LIFT, sets: 3, reps: 10, weight: 0, prog: 'linear' }
+    const bw = hist(LIFT, [[0, 10, 10, 10]], { sets: 3, reps: 10 })
+    const p = nextPrescription(bw, cfg, null, true)
+    expect(p.kind).not.toBe('deload')
+  })
+
+  it('false/absent flag behaves exactly as before (no regression)', () => {
+    const cfg = { id: LIFT, sets: 3, reps: 5, weight: 60, prog: 'linear' }
+    const withFalse = nextPrescription(hist(LIFT, [[60, 5, 5, 5]]), cfg, null, false)
+    const withoutArg = nextPrescription(hist(LIFT, [[60, 5, 5, 5]]), cfg)
+    expect(withFalse).toEqual(withoutArg)
+    expect(withFalse.kind).toBe('up')
   })
 })

@@ -8,6 +8,7 @@ import { beep, vibrate } from './lib/sound.js'
 import { t, instrFor, getLang, INSTR_LANGS } from './lib/i18n.js'
 import { nav } from './lib/nav.js'
 import { starterRoutines } from './lib/starter.js'
+import { generatePlan } from './lib/generate-plan.js'
 import Media, { Thumb } from './components/Media.jsx'
 import Stepper from './components/Stepper.jsx'
 import Icon from './components/Icon.jsx'
@@ -18,7 +19,7 @@ import { loadOfWorkouts } from './lib/muscles.js'
 import { parseImport, mergeImport } from './lib/import-csv.js'
 import { buildPlanBundle, parsePlan, mergePlan, printPlan } from './lib/plan-share.js'
 import { estimate1RM, best1RM, is1RMRecord, REP_CAP } from './lib/onerm.js'
-import { nextPrescription, applyPrescription, policyFor, defaultIncrement, POLICIES_FOR, POLICY_NAME, POLICY_DESC, MAX_BW_SETS } from './lib/progression.js'
+import { nextPrescription, applyPrescription, policyFor, defaultIncrement, isDeloadWeek, POLICIES_FOR, POLICY_NAME, POLICY_DESC, MAX_BW_SETS } from './lib/progression.js'
 import { MOBILE, shareExport } from './lib/mobile.js'
 
 const S = () => useStore.getState().S
@@ -250,6 +251,140 @@ function GoalSheet({ close }) {
   </>
 }
 export const goalSheet = () => ui().openSheet(close => <GoalSheet close={close} />)
+
+/* ============================ onboarding (signup questionnaire -> generated plan) ============================ */
+// Chains 5 required sheets (trainingGoal -> experience -> daysPerWeek -> height -> weight),
+// then writes one atomic plan. See docs/designs/onboarding-plan-generator.md.
+//
+// Every answer is held in the `answers` closure only — nothing is written to the store until
+// the final step, so an interrupted chain (app killed/backgrounded mid-flow) leaves S at its
+// pre-onboarding state, not a partial write. This is why the weight step below is its own
+// small component rather than a reuse of BwSheet: BwSheet's required:true mode both writes
+// S.bodyweight immediately (breaking that guarantee) and offers a "start without weighing in"
+// skip (defeating the premise that weight actually drives the generated plan).
+function OnboardingProgress({ step, total }) {
+  return <div className="row" style={{ gap: 6, marginBottom: 18 }}>
+    {Array.from({ length: total }, (_, i) => (
+      <span key={i} style={{ flex: 1, height: 4, borderRadius: 2, background: i < step ? 'var(--acc)' : 'var(--surface-2)' }} />
+    ))}
+  </div>
+}
+function OnboardingStep({ step, total, headline, why, note, canContinue = true, onContinue, children }) {
+  return <>
+    <OnboardingProgress step={step} total={total} />
+    <h3>{headline}</h3>
+    <div className="muted small" style={{ marginBottom: 20 }}>{why}</div>
+    {children}
+    {note && <div className="dim small" style={{ marginTop: 14 }}>{note}</div>}
+    <div style={{ height: 16 }} />
+    <Button variant="primary" disabled={!canContinue} onClick={onContinue}>{t('Continue')}</Button>
+  </>
+}
+function TrainingGoalStep({ value, onNext, close }) {
+  const [v, setV] = useState(value || null)
+  const options = [
+    { value: 'strength', label: t('Strength') },
+    { value: 'hypertrophy', label: t('Hypertrophy') },
+    { value: 'fat_loss', label: t('Fat loss') },
+    { value: 'general', label: t('General fitness') }
+  ]
+  return <OnboardingStep step={1} total={5} headline={t('What are you training for?')}
+    why={t('Shapes which split and rep ranges we build your plan from.')}
+    canContinue={!!v} onContinue={() => { close(); onNext(v) }}>
+    <div className="list" style={{ gap: 8 }}>
+      {options.map(o => <Row key={o.value} title={o.label} accessory={o.value === v ? 'check' : 'none'} onClick={() => setV(o.value)} />)}
+    </div>
+  </OnboardingStep>
+}
+function ExperienceStep({ value, onNext, close }) {
+  const [v, setV] = useState(value || 'beginner')
+  const options = [
+    { value: 'beginner', label: t('New to this') },
+    { value: 'intermediate', label: t('Some experience') },
+    { value: 'advanced', label: t('Experienced') }
+  ]
+  return <OnboardingStep step={2} total={5} headline={t('How long have you been training?')}
+    why={t('Sets your starting progression rule — how fast your weights increase.')}
+    onContinue={() => { close(); onNext(v) }}>
+    <Segmented options={options} value={v} onChange={setV} />
+  </OnboardingStep>
+}
+function DaysPerWeekStep({ value, onNext, close }) {
+  const [v, setV] = useState(value || 3)
+  const options = [3, 4, 5].map(n => ({ value: n, label: String(n) }))
+  return <OnboardingStep step={3} total={5} headline={t('How many days a week can you train?')}
+    why={t('Determines your split — which muscle groups pair on which day.')}
+    onContinue={() => { close(); onNext(v) }}>
+    <Segmented options={options} value={v} onChange={setV} />
+  </OnboardingStep>
+}
+// cm internally, always — the ft/in toggle only changes how the reading is displayed.
+const cmToFtIn = cm => { const totalIn = Math.round(cm / 2.54); return [Math.floor(totalIn / 12), totalIn % 12] }
+function HeightStep({ value, onNext, close }) {
+  const [v, setV] = useState(value || 175)
+  const [unit, setUnit] = useState('cm')
+  const [ft, inch] = cmToFtIn(v)
+  return <OnboardingStep step={4} total={5} headline={t("What's your height?")}
+    why={t('Used to calibrate exercise suggestions in your plan — stays on this device.')}
+    note={t("This step can't be skipped — your plan is built from these answers, not filled in later.")}
+    onContinue={() => { close(); onNext(v) }}>
+    <div className="card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, padding: '20px 16px' }}>
+      <Segmented options={[{ value: 'cm', label: 'cm' }, { value: 'ft', label: 'ft / in' }]} value={unit} onChange={setUnit} />
+      <div style={{ fontSize: 40, fontWeight: 800 }}>{unit === 'cm' ? `${v} cm` : `${ft}' ${inch}"`}</div>
+      <Slider value={v} min={120} max={220} step={1} onChange={setV} />
+    </div>
+  </OnboardingStep>
+}
+function OnboardingWeightStep({ value, onNext, close }) {
+  const st = useStore(s => s.S)
+  const bw = lastBW(st)
+  const [v, setV] = useState(value || (bw ? bw.w : 70))
+  return <OnboardingStep step={5} total={5} headline={t("What's your current weight?")}
+    why={t("Used to set your starting weights so day one isn't guesswork.")}
+    note={t("This step can't be skipped — your plan is built from these answers, not filled in later.")}
+    canContinue={v > 0} onContinue={() => { close(); onNext(v) }}>
+    <WeightInput value={v} setValue={setV} unit={st.unit} />
+  </OnboardingStep>
+}
+
+/** Kicks off the 5-step onboarding chain, then writes the generated plan in one atomic
+ * update (push:false — the caller pushes explicitly right after, avoiding a pullState()
+ * race with the freshly-written local plan). Calls onDone() once the write completes. */
+export function startOnboarding(onDone) {
+  const answers = {}
+  const steps = [
+    ['trainingGoal', TrainingGoalStep],
+    ['experience', ExperienceStep],
+    ['daysPerWeek', DaysPerWeekStep],
+    ['height', HeightStep],
+    ['weight', OnboardingWeightStep]
+  ]
+  let idx = 0
+  const openStep = () => {
+    const [key, Comp] = steps[idx]
+    ui().openSheet(close => <Comp value={answers[key]} close={close} onNext={v => {
+      answers[key] = v
+      idx++
+      if (idx >= steps.length) finish(); else openStep()
+    }} />, { locked: true })
+  }
+  const finish = () => {
+    const plan = generatePlan({ ...answers, unit: S().unit })
+    update(s => {
+      s.routines.push(...plan.routines)
+      Object.assign(s.week, plan.week)
+      Object.assign(s.exWeights, plan.exWeights)
+      s.trainingGoal = answers.trainingGoal
+      s.experience = answers.experience
+      s.daysPerWeek = answers.daysPerWeek
+      s.height = answers.height
+      s.planStart = todayISO()
+    }, false)
+    toast(t('Your plan is ready — {0} days a week, built around your answers.', answers.daysPerWeek))
+    onDone && onDone()
+  }
+  openStep()
+}
 
 /* ============================ exercise detail ============================ */
 // Estimated 1RM for one exercise (issue #18): what the log already implies, plus a calculator
@@ -829,8 +964,9 @@ export function beginWorkout(routineId, bw) {
   // The prescription is applied as the session is built, so you walk up to the bar with the
   // right weight already on the screen instead of being told about it afterwards. `plan` is
   // kept on the entry purely so the workout can explain the number it chose.
+  const deload = isDeloadWeek(st.planStart)
   const entries = (r ? r.ex : []).map(cfg => {
-    const plan = nextPrescription(st, cfg, r)
+    const plan = nextPrescription(st, cfg, r, deload)
     return { id: cfg.id, sg: cfg.sg, target: { ...cfg }, plan, sets: applyPrescription(buildSets(st, cfg), plan) }
   })
   update(s => {
