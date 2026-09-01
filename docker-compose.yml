@@ -22,10 +22,12 @@ services:
     restart: "no"
 
   # Passkey auth + per-user data (Node, no framework).
-  # image: prebuilt (docker compose pull). build: from source (docker compose up --build).
+  # Pull-only (no `build:`) so this file works pasted straight into a paste-mode PaaS
+  # deploy (no git checkout, so a build context can never resolve there) — self-hosters
+  # building from source instead of pulling: `docker build -t <tag> ./api` then `docker
+  # compose up -d`, same two steps `--build` used to shortcut into one.
   api:
     image: shubhamambastha24/open_gym_clone:api
-    build: ./api
     restart: unless-stopped
     env_file: .env
     environment:
@@ -34,13 +36,10 @@ services:
     volumes:
       - ./data:/data         # users, passkeys, per-user state, session secret — BACK THIS UP
 
-  # Builds the React frontend (multi-stage) and serves it, proxying /api → api
-  # and the exercise media from the shared volume. Single origin for passkeys.
+  # Serves the built React frontend, proxying /api → api and the exercise media from the
+  # shared volume. Single origin for passkeys.
   web:
     image: shubhamambastha24/open_gym_clone:web
-    build:
-      context: .
-      dockerfile: web/Dockerfile
     restart: unless-stopped
     depends_on:
       media:
