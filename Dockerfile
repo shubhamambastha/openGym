@@ -21,6 +21,11 @@ FROM nginx:alpine
 # Under docker-compose the container always gets 80 (this default) and WEB_PORT in
 # docker-compose.yml controls the host-side mapping instead — unrelated knob, don't confuse them.
 ENV PORT=80
+# API_UPSTREAM: where nginx proxies /api/ to. Default matches the docker-compose service name
+# ("api", on the compose network). On a standalone deploy (two separate Dokploy Applications,
+# no shared compose network) set this to that api app's internal host — shown in Dokploy as its
+# "Internal Host" — e.g. API_UPSTREAM=http://<internal-host>:3000.
+ENV API_UPSTREAM=http://api:3000
 COPY web/nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html
 # exercise media (img/gif) is mounted at runtime from the media volume
