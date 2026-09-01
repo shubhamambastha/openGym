@@ -7,7 +7,7 @@ import { lastEntryFor, bestWeightFor, buildSets, effectiveRoutineId, workoutVolu
 import { beep, vibrate } from './lib/sound.js'
 import { t, instrFor, getLang, INSTR_LANGS } from './lib/i18n.js'
 import { nav } from './lib/nav.js'
-import { starterRoutines } from './lib/starter.js'
+import { starterRoutines, STARTER_PLANS } from './lib/starter.js'
 import { generatePlan } from './lib/generate-plan.js'
 import Media, { Thumb } from './components/Media.jsx'
 import Stepper from './components/Stepper.jsx'
@@ -44,14 +44,28 @@ export function confirmSheet(opts) {
 }
 
 /* ============================ starter plan ============================ */
-export function loadStarterPlan() {
-  const [push, pull, legs] = starterRoutines()
+export function loadStarterPlan(key = 'ppl') {
+  const plan = STARTER_PLANS[key] || STARTER_PLANS.ppl
+  const routines = starterRoutines(key)
   update(st => {
-    st.routines.push(push, pull, legs)
-    st.week[1] = push.id; st.week[3] = pull.id; st.week[5] = legs.id
+    st.routines.push(...routines)
+    plan.weekdays.forEach((day, i) => { st.week[day] = routines[plan.dayRoutine[i]].id })
   })
-  toast(t('Starter plan loaded — Mon Push · Wed Pull · Fri Legs'))
+  toast(t('Starter plan loaded — {0}', t(plan.label)))
 }
+
+function StarterPlanPicker({ close }) {
+  return <>
+    <h3>{t('Load starter plan')}</h3>
+    <div className="list">
+      {Object.entries(STARTER_PLANS).map(([key, plan]) => <div key={key} className="item" onClick={() => { close(); loadStarterPlan(key) }}>
+        <span className="lrow-i"><Icon name={glyphOf(plan.routines[0][1])} /></span>
+        <div className="grow"><div className="tt">{t(plan.label)}</div><div className="ss">{t('{0} days/week', plan.weekdays.length)}</div></div>
+      </div>)}
+    </div>
+  </>
+}
+export const starterPlanSheet = () => ui().openSheet(close => <StarterPlanPicker close={close} />)
 
 /* ============================ weight picker (shared: body weight + goal) ============================ */
 // Fixed range, not a moving window — a window that resizes itself mid-drag (the previous
@@ -324,14 +338,19 @@ function HeightStep({ value, onNext, close }) {
   const [v, setV] = useState(value || 175)
   const [unit, setUnit] = useState('cm')
   const [ft, inch] = cmToFtIn(v)
+  const onSlide = n => setV(Math.max(120, Math.min(220, Math.round(n))))
   return <OnboardingStep step={4} total={5} headline={t("What's your height?")}
     why={t('Used to calibrate exercise suggestions in your plan — stays on this device.')}
     note={t("This step can't be skipped — your plan is built from these answers, not filled in later.")}
     onContinue={() => { close(); onNext(v) }}>
-    <div className="card" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 16, padding: '20px 16px' }}>
+    <div className="card" style={{ padding: '20px 16px' }}>
       <Segmented options={[{ value: 'cm', label: 'cm' }, { value: 'ft', label: 'ft / in' }]} value={unit} onChange={setUnit} />
-      <div style={{ fontSize: 40, fontWeight: 800 }}>{unit === 'cm' ? `${v} cm` : `${ft}' ${inch}"`}</div>
-      <Slider value={v} min={120} max={220} step={1} onChange={setV} />
+      <div className="bwstep">
+        <button className="bw-pm" onClick={() => onSlide(v - 1)} aria-label="minus 1"><Icon name="minus" /></button>
+        <div className="bw-read">{unit === 'cm' ? v : `${ft}' ${inch}"`}{unit === 'cm' && <span className="u"> cm</span>}</div>
+        <button className="bw-pm" onClick={() => onSlide(v + 1)} aria-label="plus 1"><Icon name="plus" /></button>
+      </div>
+      <Slider value={v} min={120} max={220} step={1} onChange={onSlide} />
     </div>
   </OnboardingStep>
 }
@@ -379,6 +398,11 @@ export function startOnboarding(onDone) {
       s.daysPerWeek = answers.daysPerWeek
       s.height = answers.height
       s.planStart = todayISO()
+      const iso = todayISO()
+      const ex = s.bodyweight.find(b => b.d === iso)
+      const n = Math.round((answers.weight || 0) * 10) / 10
+      if (ex) { ex.w = n; ex.t = Date.now() } else s.bodyweight.push({ d: iso, w: n, t: Date.now() })
+      s.bodyweight.sort((a, b) => (a.d < b.d ? -1 : 1))
     }, false)
     toast(t('Your plan is ready — {0} days a week, built around your answers.', answers.daysPerWeek))
     onDone && onDone()

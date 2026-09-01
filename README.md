@@ -56,6 +56,8 @@ as a home-screen app, passkey sign-in, offline support, sync across your phone a
 
 ## Features
 
+Technical reference with file pointers for each of these: [docs/FEATURES.md](docs/FEATURES.md).
+
 - ⚖️ **Body-weight tracking** — interactive chart with a goal line you set, gains/losses colored by whether they move toward it
 - 🏋️ **Weekly plan** — a routine per weekday, over a library of **1,324 exercises** (searchable, with animated demos)
 - 🗓️ **Reschedule any day** — sick, missed a session, or fewer gym days this week? Move a workout to another day without touching your weekly plan
@@ -135,6 +137,9 @@ mobile app is the install-and-done flavor.
 - **api/** — Node with no framework, one dependency (`@simplewebauthn/server`), storing everything as plain JSON files under `./data`
 - **web/** — a multi-stage image that builds the frontend and serves it with nginx, proxying `/api` to the backend so it's all on **one origin** (passkeys require this)
 
+Deeper technical dive: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (why it's built this way) and
+[docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md) (exact shape of everything in `./data`).
+
 ## Your data
 
 Lives in `./data` on your host: `db.json` (profiles + public passkeys), `state-<user>.json`
@@ -159,7 +164,8 @@ Push notification keys are generated on first run and saved to `./data/vapid.jso
 
 ## Roadmap
 
-Rough, community-driven — ideas and PRs welcome:
+Rough, community-driven — ideas and PRs welcome. Fuller version with reasoning:
+[docs/ROADMAP.md](docs/ROADMAP.md); granular actionable items: [docs/BACKLOG.md](docs/BACKLOG.md).
 
 - [x] Standalone mobile app — Android APK to sideload ([download](https://opengym.duarte-santos.ch)); on iOS as a self-hosted PWA (no store listings planned)
 - [x] Automatic progression programs (linear, Greyskull LP, double progression) with stalls and deloads

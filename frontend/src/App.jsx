@@ -1,13 +1,14 @@
 import { useEffect } from 'react'
 import { HashRouter, Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom'
-import { useStore } from './store/useStore.js'
+import { useStore, hasData } from './store/useStore.js'
 import { useUI } from './store/useUI.js'
 import { bindUI } from './components/ui.jsx'
 import { ACCENTS } from './lib/format.js'
 import { setLang, useLang } from './lib/i18n.js'
 import { setNav } from './lib/nav.js'
 import { useWakeLock } from './lib/wakelock.js'
-import { startFlow } from './sheets.jsx'
+import { MOBILE } from './lib/mobile.js'
+import { startFlow, startOnboarding } from './sheets.jsx'
 import Icon from './components/Icon.jsx'
 import TabBar from './components/TabBar.jsx'
 import ErrorBoundary from './components/ErrorBoundary.jsx'
@@ -91,6 +92,9 @@ function Shell() {
 
 export default function App() {
   const boot = useStore(s => s.boot)
-  useEffect(() => { boot() }, [boot])
+  // Mobile has no Login screen (boot() sets guest mode directly, see useStore.js) — a fresh
+  // install never hits the web guest button that fires startOnboarding(), so replicate its
+  // "no data yet" condition here once boot has restored whatever the file mirror had.
+  useEffect(() => { boot().then(() => { if (MOBILE && !hasData(useStore.getState().S)) startOnboarding() }) }, [boot])
   return <HashRouter><Shell /></HashRouter>
 }
