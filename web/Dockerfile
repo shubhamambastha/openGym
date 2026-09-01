@@ -15,6 +15,12 @@ COPY frontend/ ./
 RUN npm run build
 
 FROM nginx:alpine
-COPY web/nginx.conf /etc/nginx/conf.d/default.conf
+# PORT: what nginx listens on inside the container. Only matters when this image is deployed
+# standalone (e.g. a PaaS building just this Dockerfile, no docker-compose) — set it there to
+# dodge a host port conflict; the PaaS's own routing/domain config points at the same value.
+# Under docker-compose the container always gets 80 (this default) and WEB_PORT in
+# docker-compose.yml controls the host-side mapping instead — unrelated knob, don't confuse them.
+ENV PORT=80
+COPY web/nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html
 # exercise media (img/gif) is mounted at runtime from the media volume
