@@ -525,3 +525,41 @@ describe('isDeloadWeekFlag gates ahead of last.ok, in every mode', () => {
     expect(withFalse.kind).toBe('up')
   })
 })
+
+describe('a scheduled deload week cuts the weight once, not once per session', () => {
+  const daysAgo = n => {
+    const d = new Date(); d.setDate(d.getDate() - n)
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+  }
+  // Day 4 of week 6: the deload week began 3 days ago.
+  const planStart = daysAgo(38)
+  // Sessions given as [daysAgo, weight, ...repsPerSet].
+  const log = (rows, target = { sets: 3, reps: 5 }) => ({
+    unit: 'kg', planStart,
+    workouts: rows.map(([ago, w, ...reps]) => ({
+      d: daysAgo(ago), entries: [{ id: LIFT, target, sets: reps.map(r => ({ w, r, done: true })) }]
+    }))
+  })
+  const next = (S, extra) => nextPrescription(S, { id: LIFT, sets: 3, reps: 5, prog: 'linear', ...extra }, null, isDeloadWeek(S.planStart))
+
+  it.each([['linear'], ['greyskull'], ['double']])('%s: repeats the same reduced weight later in the week', prog => {
+    const first = next(log([[5, 40, 5, 5, 5]]), { prog })
+    expect(first).toMatchObject({ kind: 'deload', weight: 35 })
+    expect(next(log([[5, 40, 5, 5, 5], [3, 35, 5, 5, 5]]), { prog })).toEqual(first)
+    expect(next(log([[5, 40, 5, 5, 5], [3, 35, 5, 5, 5], [1, 35, 5, 5, 3]]), { prog })).toEqual(first)
+  })
+
+  it('a lift first logged during the week is cut once, from that first session', () => {
+    expect(next(log([[3, 40, 5, 5, 5]])).weight).toBe(35)
+    expect(next(log([[3, 40, 5, 5, 5], [1, 35, 5, 5, 5]])).weight).toBe(35)
+  })
+
+  it('ignores an earlier unloaded session as the weight to back off from', () => {
+    expect(next(log([[5, 0, 5, 5, 5], [3, 40, 5, 5, 5]])).weight).toBe(35)
+  })
+
+  it('builds back up from the reduced weight once the week is over', () => {
+    const S = { ...log([[8, 40, 5, 5, 5], [3, 35, 5, 5, 5]]), planStart: daysAgo(43) }
+    expect(next(S)).toMatchObject({ kind: 'up', weight: 37.5 })
+  })
+})

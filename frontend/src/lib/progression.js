@@ -18,6 +18,7 @@
 
 import { modeOf, repStep } from './history.js'
 import { EXIDX } from './exercises.js'
+import { isoOf } from './format.js'
 
 export const POLICIES = ['off', 'linear', 'greyskull', 'double', 'time']
 
@@ -64,6 +65,18 @@ export function deriveWeekNumber(planStart) {
 export function isDeloadWeek(planStart) {
   const n = deriveWeekNumber(planStart)
   return n != null && n % DELOAD_CADENCE_WEEKS === 0
+}
+// The session a scheduled deload backs off from: the last one *before* the current plan week.
+// Measuring from the most recent session instead would cut an already-reduced weight again
+// each time a lift comes up during the week. A lift first logged this week has nothing
+// earlier, so its first session is the baseline.
+function deloadBase(sessions, planStart) {
+  const n = deriveWeekNumber(planStart)
+  if (n == null) return sessions[sessions.length - 1]
+  const start = new Date(planStart + 'T00:00:00')
+  start.setDate(start.getDate() + (n - 1) * 7)
+  const from = isoOf(start)
+  return sessions.filter(s => s.d < from).pop() || sessions[0]
 }
 
 // Body parts where a 5 kg jump is normal rather than brutal.
@@ -178,7 +191,8 @@ export function stallCount(sessions) {
  * check — that check sits behind an early `if (last.ok) return {kind:'up'}`, so OR-ing into
  * it alone would be a no-op for anyone whose last session succeeded, which is the exact
  * audience a periodized deload exists for. Bodyweight work (the `w <= 0` branch) has no
- * deload path at all by pre-existing design, so the flag is a no-op there.
+ * deload path at all by pre-existing design, so the flag is a no-op there. The cut is
+ * measured from `deloadBase()`, so every session in the week gets the same reduced target.
  */
 export function nextPrescription(S, cfg, routine, isDeloadWeekFlag) {
   const mode = modeOf(cfg)
@@ -196,7 +210,7 @@ export function nextPrescription(S, cfg, routine, isDeloadWeekFlag) {
 
   if (mode === 'time') {
     if (isDeloadWeekFlag) {
-      const sec = deloadTo(last.goal || cfg.sec || 0, 5)
+      const sec = deloadTo(deloadBase(sessions, S.planStart).goal || cfg.sec || 0, 5)
       return { policy, kind: 'deload', sec, why: ['Scheduled deload week — back off to {0}s and build up again.', sec] }
     }
     if (last.ok) {
@@ -235,12 +249,13 @@ export function nextPrescription(S, cfg, routine, isDeloadWeekFlag) {
     const next = goal + repStep(cfg)
     return { policy, kind: 'up', weight: 0, reps: next, why: ['Bodyweight — every rep last time, so go for {0} this time.', next] }
   }
+  // Sessions logged without load are skipped: there is no weight in them to back off from.
+  const deloadW = isDeloadWeekFlag ? deloadTo(deloadBase(sessions.filter(s => s.weight > 0), S.planStart).weight, inc) : null
   if (policy === 'double') {
     const top = cfg.reps || last.goal || 10
     const bottom = Math.min(cfg.repsMin || Math.max(1, top - 2), top)
     if (isDeloadWeekFlag) {
-      const dw = deloadTo(w, inc)
-      return { policy, kind: 'deload', weight: dw, reps: bottom, why: ['Scheduled deload week — back off to {0} {1} and build up again.', dw, unit] }
+      return { policy, kind: 'deload', weight: deloadW, reps: bottom, why: ['Scheduled deload week — back off to {0} {1} and build up again.', deloadW, unit] }
     }
     if (last.ok) return { policy, kind: 'up', weight: snap(w + inc, inc), reps: bottom, why: ['Top of the rep range in every set — {0} {1} more, back to {2} reps.', inc, unit, bottom] }
     if (stalls >= deloadAt) {
@@ -253,8 +268,7 @@ export function nextPrescription(S, cfg, routine, isDeloadWeekFlag) {
 
   // linear + greyskull
   if (isDeloadWeekFlag) {
-    const dw = deloadTo(w, inc)
-    return { policy, kind: 'deload', weight: dw, why: ['Scheduled deload week — back off to {0} {1} and build up again.', dw, unit] }
+    return { policy, kind: 'deload', weight: deloadW, why: ['Scheduled deload week — back off to {0} {1} and build up again.', deloadW, unit] }
   }
   if (last.ok) {
     // Greyskull's final set is taken to failure: double the target reps there and you have

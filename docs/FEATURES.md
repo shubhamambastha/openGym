@@ -51,7 +51,8 @@ history on every read, nothing is stored), and is unit-tested (`progression.test
   - *Calendar-based*: `isDeloadWeek(S.planStart)` fires every 6th week since the plan was
     generated (`DELOAD_CADENCE_WEEKS`, `deriveWeekNumber()`). Checked *ahead of* the success
     branch in every policy mode, not OR'd into the stall check — otherwise a currently-succeeding
-    lifter would never see it. Only set for plans built by `generatePlan()`; a manually-built plan
+    lifter would never see it. The cut is measured from the last session before that week, so
+    training a lift twice in the week doesn't reduce it twice. Only set for plans built by `generatePlan()`; a manually-built plan
     has `S.planStart == null` and this is always a no-op.
 - **Bodyweight progression** — triggered by the *logged* weight being `<= 0`, not an `isBw` flag
   (a dip done with a belt has real load and follows the normal policies). Progresses in reps up to
